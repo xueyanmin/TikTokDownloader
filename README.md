@@ -33,6 +33,7 @@
 <ul>
 <li>✅ 下载抖音视频/图集</li>
 <li>✅ 下载抖音实况/动图</li>
+<li>✅ 下载当前登录抖音账号中仅自己可见的作品</li>
 <li>✅ 下载最高画质视频文件</li>
 <li>✅ 下载 TikTok 视频/图集</li>
 <li>✅ 下载抖音账号发布/喜欢/收藏/收藏夹作品</li>
@@ -171,6 +172,7 @@ demo()
 </li>
 <li>返回程序界面，依次选择 <code>终端交互模式</code> -> <code>批量下载链接作品</code> -> <code>手动输入待采集的作品链接</code></li>
 <li>输入抖音作品链接即可下载作品文件（TikTok 平台需要更多初始设置，详见文档）</li>
+<li>下载本人仅自己可见作品时，选择 <code>下载本人仅自己可见作品(抖音)</code>；详细说明见 <a href="docs/本人私密作品下载说明.md">本人私密作品下载说明</a></li>
 <li>更多详细说明请查看 <b><a href="https://github.com/JoeanAmier/TikTokDownloader/wiki/Documentation">项目文档</a></b></li>
 </ol>
 <p>⭐ 推荐使用 <a href="https://learn.microsoft.com/zh-cn/windows/terminal/install">Windows 终端</a>（Windows 11 自带默认终端）</p>

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 /.venv/
+/.runtime/
 /.ruff_cache/
 /.idea/
 /.run/

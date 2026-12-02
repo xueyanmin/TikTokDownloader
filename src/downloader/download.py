@@ -191,6 +191,7 @@ class Downloader:
         mix_title: str = "",
         collect_id: str = "",
         collect_name: str = "",
+        headers: dict = None,
     ) -> None:
         root = self.storage_folder(
             mode,
@@ -209,6 +210,7 @@ class Downloader:
             data,
             root,
             tiktok=tiktok,
+            headers=headers,
         )
 
     async def run_general(
@@ -676,11 +678,21 @@ class Downloader:
                 self.log.warning(
                     _("响应码异常: {error_repr}").format(error_repr=repr(e))
                 )
-                self.console.warning(
-                    _(
-                        "如果 TikTok 平台作品下载功能异常，请检查配置文件中 browser_info_tiktok 的 device_id 参数！"
-                    ),
-                )
+                if tiktok:
+                    self.console.warning(
+                        _(
+                            "如果 TikTok 平台作品下载功能异常，请检查配置文件中 browser_info_tiktok 的 device_id 参数！"
+                        ),
+                    )
+                elif (
+                    (response := getattr(e, "response", None)) is not None
+                    and response.status_code == 403
+                ):
+                    self.console.warning(
+                        _(
+                            "抖音媒体请求被拒绝，请重新登录抖音创作者中心并更新 Cookie 后重试！"
+                        ),
+                    )
                 return False
             except RequestException as e:
                 self.log.warning(_("网络异常: {error_repr}").format(error_repr=repr(e)))
@@ -761,7 +773,7 @@ class Downloader:
         *args,
         **kwargs,
     ) -> dict:
-        return (headers or self.headers_tiktok if tiktok else self.headers).copy()
+        return (headers or (self.headers_tiktok if tiktok else self.headers)).copy()
 
     @staticmethod
     def add_count(show: str, id_: str, count: SimpleNamespace):

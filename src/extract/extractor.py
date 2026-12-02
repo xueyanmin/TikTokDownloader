@@ -546,15 +546,21 @@ class Extractor:
                     x[2],
                 ),
             )
-            height, width, url = (
-                (
+            if bit_rate:
+                height, width, url = (
                     bit_rate[-1][-3],
                     bit_rate[-1][-2],
                     bit_rate[-1][-1][VIDEO_INDEX],
                 )
-                if bit_rate
-                else (-1, -1, "")
-            )
+            else:
+                # Creator Center works commonly omit bit_rate but still expose
+                # an authenticated media URL through video.play_addr.
+                height = self.safe_extract(data, "video.play_addr.height", -1)
+                width = self.safe_extract(data, "video.play_addr.width", -1)
+                url = self.safe_extract(
+                    data,
+                    f"video.play_addr.url_list[{VIDEO_INDEX}]",
+                )
             if bit_rate:
                 bitrate_size = bit_rate[-1][2]
         except AttributeError:

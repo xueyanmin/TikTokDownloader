@@ -4,6 +4,7 @@ from platform import system
 from time import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Union
+from urllib.parse import urlparse
 
 from pydantic import ValidationError
 
@@ -33,6 +34,7 @@ from ..interface import (
     LiveTikTok,
     Mix,
     MixTikTok,
+    OwnerAccount,
     Reply,
     Search,
     User,
@@ -206,6 +208,10 @@ class TikTok:
             #     _("批量下载视频原画(TikTok)"),
             #     self.detail_interactive_tiktok_unofficial,
             # ),
+            (
+                _("下载本人仅自己可见作品(抖音)"),
+                self.owner_works_interactive,
+            ),
         )
         self.__function_account = (
             (_("使用 accounts_urls 参数的账号链接(推荐)"), self.account_detail_batch),
@@ -298,6 +304,127 @@ class TikTok:
             select=select or safe_pop(self.run_command),
         )
         self.logger.info(_("已退出批量下载账号作品(TikTok)模式"))
+
+    @check_cookie_state(tiktok=False)
+    async def owner_works_interactive(self, select="", *args, **kwargs):
+        if not (batch_range := self._input_owner_batch_range(select)):
+            return None
+        private_start, private_count = batch_range
+        data, earliest, latest = await OwnerAccount(
+            self.parameter,
+            pages=self.parameter.max_pages,
+            private_start=private_start,
+            private_count=private_count,
+        ).run()
+        if not data:
+            return None
+
+        sec_user_id = await self._resolve_owner_sec_user_id(data)
+        if not sec_user_id:
+            self.logger.error(
+                _(
+                    "无法确认当前 Cookie 对应的账号，请在 owner_url.url 中填写本人抖音主页链接"
+                )
+            )
+            return None
+
+        data = OwnerAccount.select_private_works(
+            data,
+            start=private_start,
+            count=private_count,
+        )
+        if not data:
+            self.logger.warning(
+                _(
+                    "指定范围内未发现仅自己可见作品，请检查起始序号是否超出作品总数"
+                )
+            )
+            return None
+        self.logger.info(
+            _(
+                "本次选择第 {start}-{end} 个仅自己可见作品，实际处理 {count} 个"
+            ).format(
+                start=private_start,
+                end=private_start + len(data) - 1,
+                count=len(data),
+            )
+        )
+
+        info = self._configured_owner_info(sec_user_id)
+
+        result = await self._batch_process_detail(
+            data,
+            earliest=earliest,
+            latest=latest,
+            mode="post",
+            mark=getattr(self.owner, "mark", ""),
+            user_id=sec_user_id,
+            info=info,
+            download_headers=self._owner_download_headers(),
+        )
+        self.logger.info(_("已退出下载本人仅自己可见作品(抖音)模式"))
+        return result
+
+    def _input_owner_batch_range(self, select="") -> tuple[int, int] | None:
+        value = select or self.console.input(
+            _(
+                "请输入本次下载的起始序号和数量，用空格分隔（直接回车默认下载第 1-5 个；下一批可输入 6 5）："
+            )
+        )
+        if value.upper() == "Q":
+            return None
+        try:
+            parts = value.split()
+            if not parts:
+                return 1, 5
+            if len(parts) == 1:
+                start, count = int(parts[0]), 5
+            elif len(parts) == 2:
+                start, count = map(int, parts)
+            else:
+                raise ValueError
+            if start < 1 or count < 1:
+                raise ValueError
+            return start, count
+        except ValueError:
+            self.console.warning(
+                _("输入格式错误，请输入两个正整数，例如：1 5 或 6 5")
+            )
+            return None
+
+    async def _resolve_owner_sec_user_id(self, data: list[dict]) -> str:
+        for item in data:
+            if sec_user_id := item.get("author", {}).get("sec_uid", ""):
+                return sec_user_id
+        if owner_url := getattr(self.owner, "url", ""):
+            if sec_user_id := await self.check_sec_user_id(owner_url):
+                return sec_user_id
+        return getattr(self.owner, "sec_uid", "")
+
+    def _configured_owner_info(self, sec_user_id: str) -> dict | None:
+        owner_info = {
+            "uid": getattr(self.owner, "uid", ""),
+            "sec_uid": getattr(self.owner, "sec_uid", ""),
+            "nickname": getattr(self.owner, "nickname", ""),
+        }
+        if owner_info["sec_uid"] == sec_user_id and all(owner_info.values()):
+            return owner_info
+        return None
+
+    def _owner_download_headers(self) -> dict:
+        """Keep Creator Center authentication for self-visible media files."""
+        return self._authenticated_download_headers(OwnerAccount.referer)
+
+    def _collects_download_headers(self) -> dict:
+        """Keep authentication when a collection contains self-visible works."""
+        return self._authenticated_download_headers(
+            "https://www.douyin.com/user/self?showTab=favorite_collection"
+        )
+
+    def _authenticated_download_headers(self, referer: str) -> dict:
+        headers = self.parameter.headers.copy()
+        headers["Referer"] = referer
+        return headers
 
     def __summarize_results(self, count: SimpleNamespace, name=_("账号")):
         time_ = time() - count.time
@@ -728,6 +855,7 @@ class TikTok:
         mix_title: str = "",
         collect_id: str = "",
         collect_name: str = "",
+        download_headers: dict = None,
     ):
         self.logger.info(_("开始提取作品数据"))
         id_, name, mark = self.extractor.preprocessing_data(
@@ -801,6 +929,7 @@ class TikTok:
             mix_title=mix_title,
             collect_id=collect_id,
             collect_name=collect_name,
+            headers=download_headers,
         )
         return True
 
@@ -863,6 +992,7 @@ class TikTok:
         mix_title: str = "",
         collect_id: str = "",
         collect_name: str = "",
+        headers: dict = None,
     ):
         await self.downloader.run(
             data,
@@ -876,6 +1006,7 @@ class TikTok:
             mix_title=mix_title,
             collect_id=collect_id,
             collect_name=collect_name,
+            headers=headers,
         )
 
     async def detail_interactive(
@@ -2258,6 +2389,7 @@ class TikTok:
             return None
         if source:
             return data
+        self._prefer_direct_collects_media(data)
         await self._batch_process_detail(
             data,
             mode="collects",
@@ -2265,7 +2397,30 @@ class TikTok:
             collect_name=name,
             api=api,
             tiktok=tiktok,
+            download_headers=self._collects_download_headers(),
         )
+
+    @staticmethod
+    def _prefer_direct_collects_media(data: list[dict]) -> None:
+        """Prefer collection CDN URLs over private-work web redirect URLs."""
+        for item in data:
+            video = item.get("video") or {}
+            addresses = [video.get("play_addr") or {}]
+            addresses.extend(
+                (bit_rate.get("play_addr") or {})
+                for bit_rate in video.get("bit_rate") or []
+            )
+            for address in addresses:
+                urls = address.get("url_list") or []
+                direct_urls = [
+                    url
+                    for url in urls
+                    if urlparse(url).netloc.lower() != "www.douyin.com"
+                ]
+                if direct_urls:
+                    # The extractor selects the final URL; put the first CDN
+                    # direct URL there and avoid the 403-prone web redirect.
+                    address["url_list"] = direct_urls[1:] + direct_urls[:1]
 
     async def hashtag_interactive(
         self,

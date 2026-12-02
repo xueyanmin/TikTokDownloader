@@ -21,6 +21,7 @@ from ..interface.live_tiktok import LiveTikTok
 from ..interface.mix import Mix
 from ..interface.mix_tiktok import MixListTikTok
 from ..interface.mix_tiktok import MixTikTok
+from ..interface.owner_account import OwnerAccount
 from ..interface.search import Search
 from ..interface.template import API
 from ..interface.template import APITikTok
