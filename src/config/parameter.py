@@ -1124,7 +1124,7 @@ class Parameter:
         return self.__check_number_value(
             desc_length,
             "desc_length",
-            16,
+            1,
             64,
         )
 

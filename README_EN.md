@@ -22,6 +22,8 @@
 <p>🔥 DouYin / TikTok content download and data collection tool</p>
 <p>⭐ Previous project names: <code>TikTokDownloader</code></p>
 </div>
+
+> This branch adds a local GUI for the owner's public works, private works and personal collections. It provides fast list loading, single/multiple selection, load/download progress, cancellation, pre-download size estimates, per-author storage, one folder per photo album, deterministic timestamp/caption names, animated covers and live-photo video. Excel manifests record output paths, download results and play/like/comment/favorite/share counts. The owner's public/private originals can also be permanently deleted in automatic batches of 50. Start it with `.\.runtime\python312\python.exe gui.py`; the original `main.py` terminal entry remains available. See the [local GUI guide](docs/本地GUI使用说明.md) (Chinese).
 <hr>
 <p>⚠️ The project is planned to be fully refactored in version <code>6.0</code>. Support for a <code>GUI</code> or <code>WebUI</code> is expected after the refactoring is completed.</p>
 <hr>

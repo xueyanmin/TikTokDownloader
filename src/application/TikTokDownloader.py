@@ -428,12 +428,16 @@ class TikTokDownloader:
             self.run_command = self.parameter.run_command.copy()
         self.parameter.CLEANER.set_rule(TEXT_REPLACEMENT, True)
 
-    async def run(self):
+    async def run(self, run_command: list[str] | None = None):
         self.project_info()
         self.check_config()
         await self.check_settings(
             False,
         )
+        if run_command:
+            # Commands are consumed with safe_pop(), so preserve the order the
+            # caller supplied on the command line.
+            self.run_command = list(run_command)[::-1]
         if await self.disclaimer():
             await self.main_menu(safe_pop(self.run_command))
 

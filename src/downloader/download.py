@@ -305,7 +305,14 @@ class Downloader:
             self.user_agent_tiktok if tiktok else self.user_agent,
         )
 
-    async def batch_processing(self, data: list[dict], root: Path, **kwargs):
+    async def batch_processing(
+        self,
+        data: list[dict],
+        root: Path,
+        *,
+        item_progress: Callable[[str, str, int, int, str], None] | None = None,
+        **kwargs,
+    ):
         count = SimpleNamespace(
             downloaded_image=set(),
             skipped_image=set(),
@@ -321,10 +328,14 @@ class Downloader:
                 self.desc_length,
             )
             name = self.generate_detail_name(item)
+            media_type = item["type"]
+            folder_mode = self.folder_mode or (
+                media_type == _("图集") and bool(item.get("gui_album_folder"))
+            )
             temp_root, actual_root = self.deal_folder_path(
                 root,
                 name,
-                self.folder_mode,
+                folder_mode,
             )
             params = {
                 "tasks": tasks,
@@ -334,19 +345,19 @@ class Downloader:
                 "temp_root": temp_root,
                 "actual_root": actual_root,
             }
-            if (t := item["type"]) == _("图集"):
+            if media_type == _("图集"):
                 await self.download_image(
                     **params,
                     type_=_("图集"),
                     skipped=count.skipped_image,
                 )
-            elif t == _("视频"):
+            elif media_type == _("视频"):
                 await self.download_video(
                     **params,
                     type_=_("视频"),
                     skipped=count.skipped_video,
                 )
-            elif t == _("实况"):
+            elif media_type == _("实况"):
                 await self.download_image(
                     suffix="mp4",
                     type_=_("实况"),
@@ -361,7 +372,15 @@ class Downloader:
             )
             self.download_cover(**params)
         await self.downloader_chart(
-            tasks, count, self.general_progress_object(), **kwargs
+            tasks,
+            count,
+            self.general_progress_object(),
+            work_ids=[str(item["id"]) for item in data],
+            skipped_ids=(
+                count.skipped_image | count.skipped_video | count.skipped_live
+            ),
+            item_progress=item_progress,
+            **kwargs,
         )
         self.statistics_count(count)
 
@@ -371,20 +390,76 @@ class Downloader:
         count: SimpleNamespace,
         progress: Progress,
         semaphore: Semaphore = None,
+        work_ids: list[str] | None = None,
+        skipped_ids: set[str] | None = None,
+        item_progress: Callable[[str, str, int, int, str], None] | None = None,
         **kwargs,
     ):
+        totals: dict[str, int] = {}
+        for task in tasks:
+            work_id = str(task[4])
+            totals[work_id] = totals.get(work_id, 0) + 1
+        skipped_ids = {str(work_id) for work_id in (skipped_ids or set())}
+        completed: dict[str, int] = {}
+        succeeded: dict[str, int] = {}
+
+        if item_progress:
+            for work_id in dict.fromkeys(work_ids or []):
+                total = totals.get(work_id, 0)
+                if total:
+                    item_progress(work_id, "下载中", 0, total, f"0 / {total} 个文件")
+                elif work_id in skipped_ids:
+                    item_progress(
+                        work_id,
+                        "已跳过",
+                        0,
+                        0,
+                        "文件已存在或已有下载记录",
+                    )
+                else:
+                    item_progress(
+                        work_id,
+                        "失败",
+                        0,
+                        0,
+                        "未提取到可下载媒体",
+                    )
+
+        async def tracked_request(task: tuple) -> bool | None:
+            result = await self.request_file(
+                *task,
+                count=count,
+                **kwargs,
+                progress=progress,
+                semaphore=semaphore,
+            )
+            work_id = str(task[4])
+            completed[work_id] = completed.get(work_id, 0) + 1
+            if result is True:
+                succeeded[work_id] = succeeded.get(work_id, 0) + 1
+            current = completed[work_id]
+            total = totals[work_id]
+            success = succeeded.get(work_id, 0)
+            if item_progress:
+                if current < total:
+                    status = "下载中"
+                    detail = f"{current} / {total} 个文件"
+                elif success == total:
+                    status = "已完成"
+                    detail = f"{success} / {total} 个文件成功"
+                    if work_id in skipped_ids:
+                        detail += "，已有文件已跳过"
+                elif success:
+                    status = "部分失败"
+                    detail = f"成功 {success}，失败 {total - success}"
+                else:
+                    status = "失败"
+                    detail = f"{total} 个文件均下载失败"
+                item_progress(work_id, status, current, total, detail)
+            return result
+
         with progress:
-            tasks = [
-                self.request_file(
-                    *task,
-                    count=count,
-                    **kwargs,
-                    progress=progress,
-                    semaphore=semaphore,
-                )
-                for task in tasks
-            ]
-            await gather(*tasks)
+            await gather(*(tracked_request(task) for task in tasks))
 
     def deal_folder_path(
         self,
@@ -440,9 +515,11 @@ class Downloader:
                     )
                 )
                 break
-            elif self.is_exists(p := actual_root.with_name(f"{name}_{index}.{suffix}")):
+            elif self.is_exists(
+                p := actual_root.with_name(f"{name}_{index:02d}.{suffix}")
+            ):
                 self.log.info(
-                    _("【{type}】{name}_{index} 文件已存在，跳过下载").format(
+                    _("【{type}】{name}_{index:02d} 文件已存在，跳过下载").format(
                         type=type_, name=name, index=index
                     )
                 )
@@ -452,9 +529,9 @@ class Downloader:
             tasks.append(
                 (
                     img,
-                    temp_root.with_name(f"{name}_{index}.{suffix}"),
+                    temp_root.with_name(f"{name}_{index:02d}.{suffix}"),
                     p,
-                    f"【{type_}】{name}_{index}",
+                    f"【{type_}】{name}_{index:02d}",
                     id_,
                     suffix,
                 )

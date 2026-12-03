@@ -75,6 +75,7 @@ class API:
         cookie: str = "",
         proxy: str | None = None,
         *args,
+        request_interval: bool = True,
         **kwargs,
     ):
         self.headers = params.headers.copy()
@@ -89,6 +90,7 @@ class API:
         self.client: AsyncSession = params.client
         self.impersonate = params.impersonate
         self.user_agent = params.user_agent
+        self.request_interval = request_interval
         self.pages = 99999
         self.cursor = 0
         self.response = []
@@ -422,7 +424,8 @@ class API:
         # 记录请求体数据会导致日志文件体积过大，仅在必要时记录
         # self.log.info(f"Response Content: {response.content}", False)
         response.raise_for_status()
-        await wait()
+        if self.request_interval:
+            await wait()
         # if response.status_code != 200:
         #     self.log.error(f"请求 {url} 失败，响应码 {response.status_code}")
         #     return
