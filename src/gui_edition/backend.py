@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from re import search
-from typing import Callable, Iterable
+from typing import Awaitable, Callable, Iterable
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -1061,6 +1061,95 @@ class GuiBackend:
             raise RuntimeError("作品信息提取失败，没有可下载内容")
         return extracted, headers
 
+    async def _stream_refreshed_selected(
+        self,
+        items: list[WorkItem],
+        *,
+        source: str,
+        collection: CollectionInfo | None,
+        page_handler: Callable[[list[WorkItem]], Awaitable[None]],
+    ) -> set[str]:
+        """Reload selected works from DouYin and handle each fresh page at once.
+
+        Media URLs inside list responses are short-lived.  A large GUI download
+        must therefore never reuse ``WorkItem.raw`` from the visible-list cache
+        or resolve every selected work before downloading starts.  This method
+        reloads the official feed, passes only selected works from the current
+        page to ``page_handler``, and waits for that page to finish downloading
+        before requesting the next one.
+
+        The returned IDs were not present in the refreshed source.  Deliberately
+        do not fall back to their stale cached payloads.
+        """
+        self._require_cookie()
+        application, service = self._require_ready()
+        pending = {str(item.id) for item in items}
+
+        async def handle_raw_page(raw_page: list[dict]) -> None:
+            if source == SOURCE_COLLECTION:
+                service._prefer_direct_collects_media(raw_page)
+
+            fresh_items: list[WorkItem] = []
+            for raw in raw_page:
+                work_id = str(raw.get("aweme_id") or raw.get("id") or "")
+                if not work_id or work_id not in pending:
+                    continue
+                if source == SOURCE_PRIVATE and not OwnerAccount.is_private_work(raw):
+                    continue
+                if source == SOURCE_PUBLIC and OwnerAccount.is_private_work(raw):
+                    continue
+                fresh_items.append(work_from_raw(raw))
+
+            if not fresh_items:
+                return
+            await page_handler(fresh_items)
+            pending.difference_update(item.id for item in fresh_items)
+
+        if source in {SOURCE_PUBLIC, SOURCE_PRIVATE}:
+            class FreshOwnerAccount(OwnerAccount):
+                fresh_offset = 0
+
+                async def _continue_paging(inner_self) -> None:
+                    await super()._continue_paging()
+                    raw_page = inner_self.response[inner_self.fresh_offset :]
+                    inner_self.fresh_offset = len(inner_self.response)
+                    await handle_raw_page(raw_page)
+                    if not pending:
+                        inner_self.finished = True
+
+            loader = FreshOwnerAccount(
+                application.parameter,
+                pages=99999,
+                count=40,
+                request_interval=False,
+            )
+            await loader.run()
+        elif source == SOURCE_COLLECTION:
+            if collection is None:
+                raise ValueError("未选择收藏夹")
+            collector = CollectsDetail(
+                application.parameter,
+                collects_id=collection.id,
+                pages=99999,
+                count=20,
+                request_interval=False,
+            )
+            fresh_offset = 0
+
+            async def handle_collection_page() -> None:
+                nonlocal fresh_offset
+                raw_page = collector.response[fresh_offset:]
+                fresh_offset = len(collector.response)
+                await handle_raw_page(raw_page)
+                if not pending:
+                    collector.finished = True
+
+            await collector.run(callback=handle_collection_page)
+        else:
+            raise ValueError(f"未知作品来源: {source}")
+
+        return pending
+
     def _prepare_extracted(
         self,
         extracted: list[dict],
@@ -1428,49 +1517,6 @@ class GuiBackend:
             export_manifest(rows, manifest_path)
             return rows
 
-        try:
-            extracted, headers = await self._extract_selected(
-                items,
-                source=source,
-                collection=collection,
-            )
-        except Exception as error:
-            detail = str(error) or type(error).__name__
-            for item in items:
-                publish(item.id, "失败", detail=f"作品解析失败：{detail}")
-            return finish_manifest()
-
-        grouped: dict[str, list[dict]] = {}
-        prepared = self._prepare_extracted(
-            extracted,
-            source=source,
-            collection=collection,
-            create_folders=True,
-        )
-        extracted_ids: set[str] = set()
-        for data, folder in prepared:
-            work_id = str(data.get("id") or "")
-            extracted_ids.add(work_id)
-            grouped.setdefault(str(folder), []).append(data)
-            if row := rows_by_id.get(work_id):
-                row.file_name = expected_file_name(data)
-                row.output_folder = str(
-                    self._prepared_output_folder(data, folder)
-                )
-                for name in (
-                    "play_count",
-                    "digg_count",
-                    "comment_count",
-                    "collect_count",
-                    "share_count",
-                ):
-                    if (value := statistic_from_raw(data, name)) is not None:
-                        setattr(row, name, value)
-
-        for item in items:
-            if item.id not in extracted_ids:
-                publish(item.id, "失败", detail="作品详情未能解析")
-
         def item_progress(
             work_id: str,
             status: str,
@@ -1486,7 +1532,11 @@ class GuiBackend:
                 detail=detail,
             )
 
-        async def download_group(folder: str, group: list[dict]) -> None:
+        async def download_group(
+            folder: str,
+            group: list[dict],
+            headers: dict | None,
+        ) -> None:
             try:
                 await service.downloader.batch_processing(
                     group,
@@ -1519,12 +1569,94 @@ class GuiBackend:
                         ),
                     )
 
-        # Author/source directories can advance together, while a shared
-        # semaphore keeps the total number of media requests within the user's
-        # selected global limit.
-        await gather(
-            *(download_group(folder, group) for folder, group in grouped.items())
-        )
+        async def download_fresh_page(fresh_items: list[WorkItem]) -> None:
+            for item in fresh_items:
+                publish(item.id, "已刷新", detail="已获取最新地址，准备下载")
+
+            try:
+                extracted, headers = await self._extract_selected(
+                    fresh_items,
+                    source=source,
+                    collection=collection,
+                )
+            except Exception as error:
+                detail = str(error) or type(error).__name__
+                for item in fresh_items:
+                    publish(item.id, "失败", detail=f"刷新后作品解析失败：{detail}")
+                return
+
+            grouped: dict[str, list[dict]] = {}
+            fresh_by_id = {item.id: item for item in fresh_items}
+            prepared = self._prepare_extracted(
+                extracted,
+                source=source,
+                collection=collection,
+                create_folders=True,
+            )
+            extracted_ids: set[str] = set()
+            for data, folder in prepared:
+                work_id = str(data.get("id") or "")
+                extracted_ids.add(work_id)
+                grouped.setdefault(str(folder), []).append(data)
+                if row := rows_by_id.get(work_id):
+                    fresh = fresh_by_id.get(work_id)
+                    if fresh:
+                        row.author = fresh.author
+                        row.create_time = fresh.create_time
+                        row.media_type = fresh.media_type
+                        row.description = fresh.description
+                    row.file_name = expected_file_name(data)
+                    row.output_folder = str(
+                        self._prepared_output_folder(data, folder)
+                    )
+                    for name in (
+                        "play_count",
+                        "digg_count",
+                        "comment_count",
+                        "collect_count",
+                        "share_count",
+                    ):
+                        if (value := statistic_from_raw(data, name)) is not None:
+                            setattr(row, name, value)
+
+            for item in fresh_items:
+                if item.id not in extracted_ids:
+                    publish(item.id, "失败", detail="刷新后作品详情未能解析")
+
+            # Author/source directories in this fresh page can advance
+            # together.  Every page shares the one semaphore created above,
+            # preserving the user's existing global concurrency setting.
+            await gather(
+                *(
+                    download_group(folder, group, headers)
+                    for folder, group in grouped.items()
+                )
+            )
+
+        try:
+            missing_ids = await self._stream_refreshed_selected(
+                items,
+                source=source,
+                collection=collection,
+                page_handler=download_fresh_page,
+            )
+        except Exception as error:
+            detail = str(error) or type(error).__name__
+            for item in items:
+                if states.get(item.id, ("", ""))[0] not in terminal_statuses:
+                    publish(item.id, "失败", detail=f"重新加载作品失败：{detail}")
+            return finish_manifest()
+
+        for work_id in missing_ids:
+            publish(
+                work_id,
+                "失败",
+                detail="刷新后未找到作品（可能已删除或已不在当前来源）",
+            )
+
+        for item in items:
+            if states.get(item.id, ("", ""))[0] not in terminal_statuses:
+                publish(item.id, "失败", detail="刷新后下载状态丢失")
 
         return finish_manifest()
 

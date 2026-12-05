@@ -16,5 +16,6 @@ TikTokDownloader 本地 GUI 便携包
 - 便携包不包含旧电脑的 Cookie、Volume/settings.json、下载文件和日志。
 - 删除功能需要目标电脑安装 Microsoft Edge 或 Google Chrome。
 - 包内已包含 Windows 版 Python 3.12 和项目依赖，不需要另外安装 Python。
+- 大批量下载会自动按官网分页重新读取最新地址并逐页下载，不沿用列表缓存；下载并发仍使用“设置”中的原数值，无需手工拆批。
 - 收藏夹删除指永久删除本人抖音原作品，不是移出收藏夹；删除后应视为不可恢复。
 - 完整使用说明位于 docs/本地GUI使用说明.md。

@@ -825,6 +825,191 @@ def test_collection_zero_pages_is_independent_from_terminal_limit(monkeypatch):
     ]
 
 
+def test_owner_download_refreshes_private_pages_and_handles_each_page_immediately(
+    monkeypatch,
+):
+    events = []
+    constructor_calls = []
+    fresh_urls = []
+    private_status = {"self_see": True}
+    pages = [
+        [
+            raw_work(
+                aweme_id="100",
+                status=private_status,
+                video={"play_addr": {"url_list": ["https://fresh/100"]}},
+            ),
+            raw_work(aweme_id="public-noise"),
+        ],
+        [
+            raw_work(
+                aweme_id="200",
+                status=private_status,
+                video={"play_addr": {"url_list": ["https://fresh/200"]}},
+            )
+        ],
+    ]
+
+    class FakeOwnerAccount:
+        def __init__(self, _parameter, **kwargs):
+            constructor_calls.append(kwargs)
+            self.response = []
+            self.finished = False
+
+        async def run(self):
+            for number, page in enumerate(pages, start=1):
+                events.append(f"fetch:{number}")
+                self.response.extend(page)
+                await self._continue_paging()
+                if self.finished:
+                    break
+            return self.response, None, None
+
+        async def _continue_paging(self):
+            return None
+
+        @staticmethod
+        def is_private_work(item):
+            return bool((item.get("status") or {}).get("self_see"))
+
+    monkeypatch.setattr(
+        "src.gui_edition.backend.OwnerAccount",
+        FakeOwnerAccount,
+    )
+    backend = GuiBackend()
+    backend.application = SimpleNamespace(
+        parameter=SimpleNamespace(cookie_state=True)
+    )
+    backend.service = SimpleNamespace()
+    selected = [
+        work_from_raw(
+            raw_work(
+                aweme_id=work_id,
+                status=private_status,
+                video={"play_addr": {"url_list": [f"https://stale/{work_id}"]}},
+            )
+        )
+        for work_id in ("100", "200", "missing")
+    ]
+
+    async def handle_page(fresh_items):
+        events.append("handle:" + ",".join(item.id for item in fresh_items))
+        fresh_urls.extend(
+            item.raw["video"]["play_addr"]["url_list"][0]
+            for item in fresh_items
+        )
+
+    missing = run(
+        backend._stream_refreshed_selected(
+            selected,
+            source=SOURCE_PRIVATE,
+            collection=None,
+            page_handler=handle_page,
+        )
+    )
+
+    assert events == ["fetch:1", "handle:100", "fetch:2", "handle:200"]
+    assert fresh_urls == ["https://fresh/100", "https://fresh/200"]
+    assert missing == {"missing"}
+    assert constructor_calls == [
+        {"pages": 99999, "count": 40, "request_interval": False}
+    ]
+
+
+def test_collection_download_refreshes_and_handles_each_page_immediately(
+    monkeypatch,
+):
+    events = []
+    constructor_calls = []
+    pages = [
+        [
+            raw_work(
+                aweme_id="100",
+                video={"play_addr": {"url_list": ["https://fresh/100"]}},
+            )
+        ],
+        [
+            raw_work(
+                aweme_id="200",
+                video={"play_addr": {"url_list": ["https://fresh/200"]}},
+            )
+        ],
+    ]
+
+    class FakeCollectsDetail:
+        def __init__(self, _parameter, **kwargs):
+            constructor_calls.append(kwargs)
+            self.response = []
+            self.finished = False
+
+        async def run(self, callback):
+            for number, page in enumerate(pages, start=1):
+                events.append(f"fetch:{number}")
+                self.response.extend(page)
+                await callback()
+                if self.finished:
+                    break
+            return self.response
+
+    def prefer_direct_media(raw_page):
+        for raw in raw_page:
+            work_id = raw["aweme_id"]
+            raw["video"]["play_addr"]["url_list"] = [
+                f"https://direct/{work_id}"
+            ]
+
+    monkeypatch.setattr(
+        "src.gui_edition.backend.CollectsDetail",
+        FakeCollectsDetail,
+    )
+    backend = GuiBackend()
+    backend.application = SimpleNamespace(
+        parameter=SimpleNamespace(cookie_state=True)
+    )
+    backend.service = SimpleNamespace(
+        _prefer_direct_collects_media=prefer_direct_media
+    )
+    selected = [
+        work_from_raw(
+            raw_work(
+                aweme_id=work_id,
+                video={"play_addr": {"url_list": [f"https://stale/{work_id}"]}},
+            )
+        )
+        for work_id in ("100", "200")
+    ]
+
+    async def handle_page(fresh_items):
+        item = fresh_items[0]
+        url = item.raw["video"]["play_addr"]["url_list"][0]
+        events.append(f"handle:{item.id}:{url}")
+
+    missing = run(
+        backend._stream_refreshed_selected(
+            selected,
+            source=SOURCE_COLLECTION,
+            collection=SimpleNamespace(id="collection-1", name="测试收藏夹"),
+            page_handler=handle_page,
+        )
+    )
+
+    assert events == [
+        "fetch:1",
+        "handle:100:https://direct/100",
+        "fetch:2",
+        "handle:200:https://direct/200",
+    ]
+    assert missing == set()
+    assert constructor_calls == [
+        {
+            "collects_id": "collection-1",
+            "pages": 99999,
+            "count": 20,
+            "request_interval": False,
+        }
+    ]
+
+
 def test_progressive_work_render_only_appends_new_rows():
     class FakeTree:
         def __init__(self):
@@ -1183,10 +1368,61 @@ def test_gui_download_progress_updates_row_and_totals():
     assert "失败 1" in selections[-1]
 
 
-def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
+def test_download_selected_reports_work_missing_after_refresh(tmp_path):
+    class Cleaner:
+        @staticmethod
+        def filter_name(value, default=""):
+            return value or default
+
+    class FakeDownloader:
+        @staticmethod
+        def generate_detail_name(data):
+            return f"{data['create_time']}_{data['desc']}"
+
+    backend = GuiBackend()
+    backend.application = SimpleNamespace(
+        parameter=SimpleNamespace(root=tmp_path, cookie_state=True)
+    )
+    backend.service = SimpleNamespace(
+        parameter=SimpleNamespace(CLEANER=Cleaner()),
+        downloader=FakeDownloader(),
+    )
+    backend.output_root = tmp_path
+    item = work_from_raw(
+        raw_work(
+            video={"play_addr": {"url_list": ["https://stale/not-used"]}}
+        )
+    )
+
+    async def refresh_without_match(
+        _items,
+        *,
+        source,
+        collection,
+        page_handler,
+    ):
+        assert source == SOURCE_PUBLIC
+        assert collection is None
+        assert page_handler is not None
+        return {item.id}
+
+    backend._stream_refreshed_selected = refresh_without_match
+    row = run(backend.download_selected([item], source=SOURCE_PUBLIC))[0]
+
+    assert row.status == (
+        "失败：刷新后未找到作品（可能已删除或已不在当前来源）"
+    )
+
+
+def test_download_selected_groups_by_author_and_exports_manifest(
+    tmp_path,
+    monkeypatch,
+):
     active_groups = 0
     max_active_groups = 0
     download_semaphores = []
+    refreshed_pages = []
+    extracted_media_urls = []
 
     class Cleaner:
         @staticmethod
@@ -1225,6 +1461,9 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
             return None
 
         async def _batch_process_detail(self, raw, **_kwargs):
+            extracted_media_urls.extend(
+                item["video"]["play_addr"]["url_list"][0] for item in raw
+            )
             return [
                 {
                     "id": item["aweme_id"],
@@ -1232,7 +1471,7 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
                     "create_time": "20260102_030405",
                     "nickname": item["author"]["nickname"],
                     "type": "视频",
-                    "downloads": "https://example/video",
+                    "downloads": item["video"]["play_addr"]["url_list"][0],
                     **(
                         {
                             "play_count": 90,
@@ -1248,12 +1487,35 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
                 for item in raw
             ]
 
+    class FakeOwnerAccount:
+        def __init__(self, _parameter, **_kwargs):
+            self.response = []
+            self.finished = False
+
+        async def run(self):
+            for page in refreshed_pages:
+                self.response.extend(page)
+                await self._continue_paging()
+                if self.finished:
+                    break
+            return self.response, None, None
+
+        async def _continue_paging(self):
+            return None
+
+        @staticmethod
+        def is_private_work(item):
+            return bool((item.get("status") or {}).get("self_see"))
+
     backend = GuiBackend()
-    backend.application = SimpleNamespace(parameter=SimpleNamespace(root=tmp_path))
+    backend.application = SimpleNamespace(
+        parameter=SimpleNamespace(root=tmp_path, cookie_state=True)
+    )
     backend.service = FakeService()
     backend.output_root = tmp_path
     first = work_from_raw(
         raw_work(
+            video={"play_addr": {"url_list": ["https://stale/first"]}},
             statistics={
                 "play_count": 9000,
                 "digg_count": 800,
@@ -1266,12 +1528,39 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
     second = work_from_raw(
         raw_work(
             aweme_id="7345678901234567891",
+            video={"play_addr": {"url_list": ["https://stale/second"]}},
             author={
                 "nickname": "另一位/作者",
                 "uid": "10002",
                 "sec_uid": "MS4wLjAC",
             },
         )
+    )
+    refreshed_pages.extend(
+        [
+            [
+                raw_work(
+                    video={
+                        "play_addr": {"url_list": ["https://fresh/first"]}
+                    },
+                ),
+                raw_work(
+                    aweme_id="7345678901234567891",
+                    video={
+                        "play_addr": {"url_list": ["https://fresh/second"]}
+                    },
+                    author={
+                        "nickname": "另一位/作者",
+                        "uid": "10002",
+                        "sec_uid": "MS4wLjAC",
+                    },
+                ),
+            ]
+        ]
+    )
+    monkeypatch.setattr(
+        "src.gui_edition.backend.OwnerAccount",
+        FakeOwnerAccount,
     )
 
     progress = []
@@ -1298,6 +1587,10 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
     assert max_active_groups == 2
     assert len({id(value) for value in download_semaphores}) == 1
     assert download_semaphores[0]._value == 7
+    assert extracted_media_urls == [
+        "https://fresh/first",
+        "https://fresh/second",
+    ]
     manifest_paths = list(tmp_path.glob("下载清单_*.xlsx"))
     assert len(manifest_paths) == 1
     first_row = next(row for row in rows if row.work_id == first.id)
