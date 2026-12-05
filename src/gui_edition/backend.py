@@ -26,6 +26,10 @@ DOUYIN_SELF_MANAGE_URL = (
     "https://www.douyin.com/user/self?showSubTab=private_post&showTab=post"
 )
 DOUYIN_DELETE_BATCH_SIZE = 50
+DOUYIN_DELETE_PAGE_READY_TIMEOUT = 60000
+DOUYIN_DELETE_MODULE_READY_TIMEOUT = 15000
+DOUYIN_DELETE_REQUEST_TIMEOUT = 60
+DOUYIN_DELETE_PAGE_READY_ATTEMPTS = 2
 BROWSER_EXECUTABLES = (
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
     Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
@@ -52,6 +56,22 @@ GUI_SETTINGS_PROFILE = {
     "desc_length": 10,
     "folder_mode": False,
 }
+GUI_DOWNLOAD_WORKERS_KEY = "gui_download_workers"
+GUI_DOWNLOAD_WORKERS_DEFAULT = 6
+GUI_DOWNLOAD_WORKERS_MIN = 1
+GUI_DOWNLOAD_WORKERS_MAX = 12
+
+
+def normalize_download_workers(value: object) -> int:
+    """Return a safe GUI-only media download concurrency."""
+    try:
+        workers = int(value)
+    except (TypeError, ValueError):
+        workers = GUI_DOWNLOAD_WORKERS_DEFAULT
+    return min(
+        max(workers, GUI_DOWNLOAD_WORKERS_MIN),
+        GUI_DOWNLOAD_WORKERS_MAX,
+    )
 
 
 @dataclass(slots=True)
@@ -113,7 +133,9 @@ class WorkLoadProgress:
     page_limit: int
     more_available: bool
     excluded_count: int = 0
+    filter_excluded_count: int = 0
     raw_total_count: int | None = None
+    stopped_by_start_date: bool = False
 
 
 @dataclass(slots=True)
@@ -192,16 +214,21 @@ def delete_results_from_batch(
             DeleteResult(
                 work_id,
                 "删除失败",
-                "官网批量删除模块未加载，请更新 Cookie 后重试",
+                "官网批量管理页面未就绪，请刷新作品后重试",
             )
             for work_id in work_ids
         ]
     if response.get("requestError"):
+        detail = (
+            "官网删除请求超时，结果无法确认，请刷新作品列表核对"
+            if response.get("requestError") == "timeout"
+            else "官网删除请求中断，结果无法确认，请刷新作品列表核对"
+        )
         return [
             DeleteResult(
                 work_id,
                 "删除结果未知",
-                "批量请求状态无法确认，请刷新作品列表核对",
+                detail,
             )
             for work_id in work_ids
         ]
@@ -253,6 +280,43 @@ def response_total(data: dict) -> int | None:
         if count >= 0:
             return count
     return None
+
+
+def filter_loaded_works(
+    works: list[WorkItem],
+    *,
+    media_type: str = "",
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[WorkItem]:
+    """Apply the GUI load conditions to works already returned by one page."""
+    filtered: list[WorkItem] = []
+    for item in works:
+        if media_type and item.media_type != media_type:
+            continue
+        published = datetime.fromtimestamp(item.timestamp).date()
+        if start_date and published < start_date:
+            continue
+        if end_date and published > end_date:
+            continue
+        filtered.append(item)
+    return filtered
+
+
+def page_reached_start_date(raw_items: list[dict], start_date: date | None) -> bool:
+    """Return whether a newest-to-oldest page has crossed the inclusive start."""
+    if not start_date:
+        return False
+    timestamps: list[int] = []
+    for item in raw_items:
+        try:
+            timestamps.append(int(item.get("create_time")))
+        except (TypeError, ValueError):
+            continue
+    return bool(
+        timestamps
+        and datetime.fromtimestamp(timestamps[-1]).date() < start_date
+    )
 
 
 def format_estimated_size(
@@ -513,13 +577,16 @@ class GuiBackend:
         self.service: TikTok | None = None
         self.last_manifest: list[ManifestRow] = []
         self.output_root: Path | None = None
-        self._owner_works_cache: dict[int, list[dict]] = {}
+        self._owner_works_cache: dict[tuple[int, int | None], list[dict]] = {}
         self._owner_works_progress_cache: dict[
-            int,
-            tuple[int, bool, int | None],
+            tuple[int, int | None],
+            tuple[int, bool, int | None, bool],
         ] = {}
         self._collections_cache: list[CollectionInfo] | None = None
-        self._collection_works_cache: dict[tuple[str, int], list[dict]] = {}
+        self._collection_works_cache: dict[
+            tuple[str, int, int | None],
+            list[dict],
+        ] = {}
 
     async def start(self) -> dict:
         if self.application:
@@ -573,6 +640,10 @@ class GuiBackend:
         self._owner_works_cache.clear()
         self._owner_works_progress_cache.clear()
 
+    def clear_collection_works_cache(self) -> None:
+        self._collections_cache = None
+        self._collection_works_cache.clear()
+
     def _apply_download_profile(self) -> None:
         _, service = self._require_ready()
         # GUI contract: YYYYMMDD_HHmmss_文案前10字符
@@ -596,6 +667,9 @@ class GuiBackend:
             "static_cover": parameter.static_cover,
             "music": parameter.music,
             "original_quality": parameter.original_quality,
+            "download_workers": normalize_download_workers(
+                stored_settings.get(GUI_DOWNLOAD_WORKERS_KEY)
+            ),
             # Keep the persisted value here. Parameter normalizes 0 (unlimited)
             # to 99999 internally, which was confusing when shown in the GUI.
             "max_pages": int(stored_settings.get("max_pages") or 0),
@@ -611,6 +685,7 @@ class GuiBackend:
         static_cover: bool,
         music: bool,
         original_quality: bool,
+        download_workers: int,
         max_pages: int,
     ) -> dict:
         application, _ = self._require_ready()
@@ -626,6 +701,9 @@ class GuiBackend:
                 "static_cover": bool(static_cover),
                 "music": bool(music),
                 "original_quality": bool(original_quality),
+                GUI_DOWNLOAD_WORKERS_KEY: normalize_download_workers(
+                    download_workers
+                ),
                 "max_pages": max(int(max_pages), 0),
             }
             | GUI_SETTINGS_PROFILE
@@ -645,6 +723,9 @@ class GuiBackend:
         source: str,
         pages: int = 0,
         *,
+        media_type: str = "",
+        start_date: date | None = None,
+        end_date: date | None = None,
         force_refresh: bool = False,
         progress: Callable[[WorkLoadProgress], None] | None = None,
     ) -> list[WorkItem]:
@@ -657,7 +738,10 @@ class GuiBackend:
         # large limit for the GUI's 0 = all contract.
         request_pages = page_limit or 99999
 
-        def summarize(raw_items: list[dict]) -> list[WorkItem]:
+        if start_date and end_date and start_date > end_date:
+            raise ValueError("开始日期不能晚于结束日期")
+
+        def source_works(raw_items: list[dict]) -> list[WorkItem]:
             if source == SOURCE_PRIVATE:
                 raw_items = OwnerAccount.filter_private_works(raw_items)
             elif source == SOURCE_PUBLIC:
@@ -670,22 +754,44 @@ class GuiBackend:
                 raise ValueError(f"未知作品来源: {source}")
             return [work_from_raw(item) for item in raw_items]
 
-        cache_hit = not force_refresh and page_limit in self._owner_works_cache
+        def summarize(raw_items: list[dict]) -> list[WorkItem]:
+            return filter_loaded_works(
+                source_works(raw_items),
+                media_type=media_type,
+                start_date=start_date,
+                end_date=end_date,
+            )
+
+        cache_key = (
+            page_limit,
+            start_date.toordinal() if start_date else None,
+        )
+        cache_hit = not force_refresh and cache_key in self._owner_works_cache
         if not cache_hit:
             class GuiOwnerAccount(OwnerAccount):
                 gui_page = 0
                 gui_total: int | None = None
+                gui_stopped_by_start_date = False
 
                 def check_response(inner_self, data_dict, *args, **kwargs):
                     inner_self.gui_page += 1
                     if (total := response_total(data_dict)) is not None:
                         inner_self.gui_total = total
-                    return super().check_response(data_dict, *args, **kwargs)
+                    page_items = list(data_dict.get("aweme_list") or [])
+                    result = super().check_response(data_dict, *args, **kwargs)
+                    if (
+                        data_dict.get("has_more")
+                        and page_reached_start_date(page_items, start_date)
+                    ):
+                        inner_self.finished = True
+                        inner_self.gui_stopped_by_start_date = True
+                    return result
 
                 async def _continue_paging(inner_self) -> None:
                     await super()._continue_paging()
                     if progress:
                         items = summarize(inner_self.response)
+                        current_source = source_works(inner_self.response)
                         progress(
                             WorkLoadProgress(
                                 items=items,
@@ -697,8 +803,16 @@ class GuiBackend:
                                 page=inner_self.gui_page,
                                 page_limit=page_limit,
                                 more_available=not inner_self.finished,
-                                excluded_count=len(inner_self.response) - len(items),
+                                excluded_count=(
+                                    len(inner_self.response) - len(current_source)
+                                ),
+                                filter_excluded_count=(
+                                    len(current_source) - len(items)
+                                ),
                                 raw_total_count=inner_self.gui_total,
+                                stopped_by_start_date=(
+                                    inner_self.gui_stopped_by_start_date
+                                ),
                             )
                         )
 
@@ -709,19 +823,23 @@ class GuiBackend:
                 request_interval=False,
             )
             raw, _, _ = await loader.run()
-            self._owner_works_cache[page_limit] = raw
-            self._owner_works_progress_cache[page_limit] = (
+            self._owner_works_cache[cache_key] = raw
+            self._owner_works_progress_cache[cache_key] = (
                 loader.gui_page,
                 not loader.finished,
                 loader.gui_total,
+                loader.gui_stopped_by_start_date,
             )
-        raw = self._owner_works_cache[page_limit]
+        raw = self._owner_works_cache[cache_key]
         items = summarize(raw)
         if cache_hit and progress:
-            page, more_available, raw_total = self._owner_works_progress_cache.get(
-                page_limit,
-                (0, False, None),
+            page, more_available, raw_total, stopped_by_start = (
+                self._owner_works_progress_cache.get(
+                    cache_key,
+                    (0, False, None, False),
+                )
             )
+            current_source = source_works(raw)
             progress(
                 WorkLoadProgress(
                     items=items,
@@ -730,8 +848,10 @@ class GuiBackend:
                     page=page,
                     page_limit=page_limit,
                     more_available=more_available,
-                    excluded_count=len(raw) - len(items),
+                    excluded_count=len(raw) - len(current_source),
+                    filter_excluded_count=len(current_source) - len(items),
                     raw_total_count=raw_total,
+                    stopped_by_start_date=stopped_by_start,
                 )
             )
         return items
@@ -770,25 +890,43 @@ class GuiBackend:
         collection_id: str,
         pages: int = 0,
         *,
+        media_type: str = "",
+        start_date: date | None = None,
+        end_date: date | None = None,
         expected_total: int | None = None,
         force_refresh: bool = False,
         progress: Callable[[WorkLoadProgress], None] | None = None,
     ) -> list[WorkItem]:
         self._require_cookie()
         application, service = self._require_ready()
+        if start_date and end_date and start_date > end_date:
+            raise ValueError("开始日期不能晚于结束日期")
         page_limit = max(int(pages), 0)
         request_pages = page_limit or 99999
-        cache_key = (collection_id, page_limit)
+        cache_key = (
+            collection_id,
+            page_limit,
+            start_date.toordinal() if start_date else None,
+        )
         if force_refresh or cache_key not in self._collection_works_cache:
             class GuiCollectsDetail(CollectsDetail):
                 gui_page = 0
                 gui_total: int | None = None
+                gui_stopped_by_start_date = False
 
                 def check_response(inner_self, data_dict, *args, **kwargs):
                     inner_self.gui_page += 1
                     if (total := response_total(data_dict)) is not None:
                         inner_self.gui_total = total
-                    return super().check_response(data_dict, *args, **kwargs)
+                    page_items = list(data_dict.get("aweme_list") or [])
+                    result = super().check_response(data_dict, *args, **kwargs)
+                    if (
+                        data_dict.get("has_more")
+                        and page_reached_start_date(page_items, start_date)
+                    ):
+                        inner_self.finished = True
+                        inner_self.gui_stopped_by_start_date = True
+                    return result
 
             collector = GuiCollectsDetail(
                 application.parameter,
@@ -800,11 +938,19 @@ class GuiBackend:
 
             async def report_progress() -> None:
                 if progress:
-                    items = [work_from_raw(item) for item in collector.response]
+                    fetched_items = [
+                        work_from_raw(item) for item in collector.response
+                    ]
+                    items = filter_loaded_works(
+                        fetched_items,
+                        media_type=media_type,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
                     progress(
                         WorkLoadProgress(
                             items=items,
-                            fetched_count=len(items),
+                            fetched_count=len(fetched_items),
                             total_count=(
                                 collector.gui_total
                                 if collector.gui_total is not None
@@ -813,6 +959,12 @@ class GuiBackend:
                             page=collector.gui_page,
                             page_limit=page_limit,
                             more_available=not collector.finished,
+                            filter_excluded_count=(
+                                len(fetched_items) - len(items)
+                            ),
+                            stopped_by_start_date=(
+                                collector.gui_stopped_by_start_date
+                            ),
                         )
                     )
 
@@ -820,7 +972,12 @@ class GuiBackend:
             service._prefer_direct_collects_media(raw)
             self._collection_works_cache[cache_key] = raw
         raw = self._collection_works_cache[cache_key]
-        return [work_from_raw(item) for item in raw]
+        return filter_loaded_works(
+            [work_from_raw(item) for item in raw],
+            media_type=media_type,
+            start_date=start_date,
+            end_date=end_date,
+        )
 
     @staticmethod
     def _owner_identity(items: list[WorkItem], service: TikTok) -> tuple[str, str]:
@@ -1201,6 +1358,7 @@ class GuiBackend:
         static_cover: bool | None = None,
         music: bool | None = None,
         original_quality: bool | None = None,
+        download_workers: int = GUI_DOWNLOAD_WORKERS_DEFAULT,
         progress: Callable[[DownloadProgress], None] | None = None,
     ) -> list[ManifestRow]:
         if not items:
@@ -1213,6 +1371,8 @@ class GuiBackend:
             original_quality=original_quality,
         )
         output_root = self.output_root or Path(application.parameter.root)
+        download_workers = normalize_download_workers(download_workers)
+        download_semaphore = Semaphore(download_workers)
         rows = self.manifest_from_items(
             items,
             source=source,
@@ -1326,13 +1486,14 @@ class GuiBackend:
                 detail=detail,
             )
 
-        for folder, group in grouped.items():
+        async def download_group(folder: str, group: list[dict]) -> None:
             try:
                 await service.downloader.batch_processing(
                     group,
                     Path(folder),
                     headers=headers,
                     item_progress=item_progress,
+                    semaphore=download_semaphore,
                 )
             except Exception as error:
                 detail = str(error) or type(error).__name__
@@ -1358,7 +1519,81 @@ class GuiBackend:
                         ),
                     )
 
+        # Author/source directories can advance together, while a shared
+        # semaphore keeps the total number of media requests within the user's
+        # selected global limit.
+        await gather(
+            *(download_group(folder, group) for folder, group in grouped.items())
+        )
+
         return finish_manifest()
+
+    @staticmethod
+    async def _prepare_douyin_delete_page(page) -> None:
+        """Wait for the owner feed, then enter the lazy-loaded batch manager."""
+        last_error: Exception | None = None
+        for attempt in range(DOUYIN_DELETE_PAGE_READY_ATTEMPTS):
+            try:
+                await page.goto(
+                    DOUYIN_SELF_MANAGE_URL,
+                    wait_until="domcontentloaded",
+                    timeout=45000,
+                )
+                await page.wait_for_function(
+                    """
+                    () => performance.getEntriesByType("resource").some((entry) => {
+                        try {
+                            return new URL(entry.name, location.href).pathname ===
+                                "/aweme/v1/web/private/aweme/";
+                        } catch (_) {
+                            return false;
+                        }
+                    })
+                    """,
+                    timeout=DOUYIN_DELETE_PAGE_READY_TIMEOUT,
+                )
+                batch_button = page.get_by_text("批量管理", exact=True)
+                await batch_button.wait_for(state="visible", timeout=10000)
+                await batch_button.click()
+                await page.wait_for_function(
+                    """
+                    () => {
+                        const chunkQueue = window.webpackChunkdouyin_web;
+                        if (!Array.isArray(chunkQueue)) {
+                            return false;
+                        }
+                        if (!window.__douyinDeleteWebpackRequire) {
+                            chunkQueue.push([
+                                [`codex-delete-ready-${Date.now()}`],
+                                {},
+                                (runtime) => {
+                                    window.__douyinDeleteWebpackRequire = runtime;
+                                },
+                            ]);
+                        }
+                        const runtime = window.__douyinDeleteWebpackRequire;
+                        return Boolean(
+                            runtime &&
+                            runtime.m &&
+                            Object.keys(runtime.m).some((id) =>
+                                String(runtime.m[id]).includes(
+                                    "/aweme/v1/web/aweme/delete/multi/"
+                                )
+                            )
+                        );
+                    }
+                    """,
+                    timeout=DOUYIN_DELETE_MODULE_READY_TIMEOUT,
+                )
+                return
+            except Exception as error:
+                last_error = error
+                if attempt + 1 < DOUYIN_DELETE_PAGE_READY_ATTEMPTS:
+                    await page.wait_for_timeout(1500)
+        raise RuntimeError(
+            "抖音官网作品列表或批量管理模块连续两次加载失败，"
+            "未提交任何删除请求，请稍后刷新作品再试"
+        ) from last_error
 
     @staticmethod
     async def _delete_batch_from_douyin_page(
@@ -1371,13 +1606,15 @@ class GuiBackend:
                 if (!Array.isArray(chunkQueue)) {
                     return { setupError: "webpack queue unavailable" };
                 }
-                let webpackRequire = null;
-                const probeId = `codex-delete-${Date.now()}-${Math.random()}`;
-                chunkQueue.push([
-                    [probeId],
-                    {},
-                    (runtime) => { webpackRequire = runtime; },
-                ]);
+                let webpackRequire = window.__douyinDeleteWebpackRequire || null;
+                if (!webpackRequire) {
+                    const probeId = `codex-delete-${Date.now()}-${Math.random()}`;
+                    chunkQueue.push([
+                        [probeId],
+                        {},
+                        (runtime) => { webpackRequire = runtime; },
+                    ]);
+                }
                 if (!webpackRequire || !webpackRequire.m) {
                     return { setupError: "webpack runtime unavailable" };
                 }
@@ -1416,7 +1653,7 @@ class GuiBackend:
                     script,
                     {"workIds": work_ids},
                 ),
-                timeout=45,
+                timeout=DOUYIN_DELETE_REQUEST_TIMEOUT,
             )
         except asyncio.TimeoutError:
             response = {"requestError": "timeout"}
@@ -1436,13 +1673,15 @@ class GuiBackend:
         The official page supplies DouYin's current security signature and its
         current multi-delete implementation.  The official client submits at
         most 50 IDs per request; the GUI repeats those batches without the
-        website's manual 100-item selection limit.  No local-file or download-
-        history check is performed by design.
+        website's manual 100-item selection limit.  DouYin remains the source
+        of truth for ownership: non-owner IDs are rejected by the server and
+        reported per item instead of blocking the whole local batch.  No local-
+        file or download-history check is performed by design.
         """
         if not items:
             raise ValueError("请至少选择一个作品")
-        if source not in {SOURCE_PUBLIC, SOURCE_PRIVATE}:
-            raise ValueError("收藏夹作品不能通过这里删除，只支持本人公开或私密作品")
+        if source not in {SOURCE_PUBLIC, SOURCE_PRIVATE, SOURCE_COLLECTION}:
+            raise ValueError(f"未知作品来源: {source}")
         self._require_cookie()
         application, _ = self._require_ready()
         cookies = douyin_playwright_cookies(application.parameter.cookie_str)
@@ -1489,17 +1728,15 @@ class GuiBackend:
                 await context.add_cookies(cookies)
                 page = await context.new_page()
                 page.set_default_timeout(30000)
-                await page.goto(
-                    DOUYIN_SELF_MANAGE_URL,
-                    wait_until="domcontentloaded",
-                    timeout=45000,
-                )
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=15000)
-                except Exception:
-                    # DouYin keeps background requests alive; the web modules
-                    # can still be ready after DOMContentLoaded.
-                    await page.wait_for_timeout(2500)
+                if items:
+                    publish(
+                        DeleteResult(
+                            items[0].id,
+                            "等待删除",
+                            "正在等待官网作品列表和批量管理模块",
+                        )
+                    )
+                await self._prepare_douyin_delete_page(page)
 
                 valid_items: list[WorkItem] = []
                 for item in items:
@@ -1526,6 +1763,8 @@ class GuiBackend:
 
         if any(result.status == "已删除" for result in results):
             self.clear_owner_works_cache()
+            if source == SOURCE_COLLECTION:
+                self.clear_collection_works_cache()
         return results
 
     def export_last_manifest(self, path: Path) -> Path:

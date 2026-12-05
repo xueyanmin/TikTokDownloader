@@ -8,7 +8,7 @@ import sys
 import threading
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tkinter import (
     BOTH,
@@ -29,6 +29,9 @@ from tkinter import (
 from typing import Callable, Coroutine
 
 from .backend import (
+    GUI_DOWNLOAD_WORKERS_DEFAULT,
+    GUI_DOWNLOAD_WORKERS_MAX,
+    GUI_DOWNLOAD_WORKERS_MIN,
     SOURCE_COLLECTION,
     SOURCE_LABELS,
     SOURCE_PRIVATE,
@@ -43,11 +46,26 @@ from .backend import (
     WorkItem,
     WorkLoadProgress,
     format_estimated_size,
+    normalize_download_workers,
 )
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+WORK_TYPE_FILTER_ALL = "全部类型"
+WORK_TYPE_FILTERS = (WORK_TYPE_FILTER_ALL, "视频", "图集", "实况")
+
+
+def parse_work_filter_date(value: str) -> date | None:
+    text = value.strip()
+    if not text:
+        return None
+    for pattern in ("%Y%m%d", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
+            continue
+    raise ValueError("日期格式不正确，请填写 YYYYMMDD 或 YYYY-MM-DD")
 
 
 class AsyncBridge:
@@ -224,7 +242,11 @@ class DownloaderGUI:
         self.source_var = StringVar(value=SOURCE_LABELS[SOURCE_PUBLIC])
         self.collection_var = StringVar()
         self.list_pages_var = IntVar(value=0)
+        self.filter_type_var = StringVar(value=WORK_TYPE_FILTER_ALL)
+        self.filter_start_var = StringVar()
+        self.filter_end_var = StringVar()
         self.max_pages_var = IntVar(value=0)
+        self.download_workers_var = IntVar(value=GUI_DOWNLOAD_WORKERS_DEFAULT)
         self.status_var = StringVar(value="准备中")
         self.selection_var = StringVar(value="尚未加载作品")
         self.owner_url_var = StringVar()
@@ -333,6 +355,42 @@ class DownloaderGUI:
         )
         self.stop_button.grid(row=0, column=8, padx=(10, 0))
         controls.columnconfigure(3, weight=1)
+
+        filters = ttk.Frame(controls)
+        filters.grid(row=1, column=0, columnspan=9, sticky="ew", pady=(12, 0))
+        ttk.Label(filters, text="加载条件").pack(side=LEFT)
+        self.filter_type_box = ttk.Combobox(
+            filters,
+            textvariable=self.filter_type_var,
+            values=WORK_TYPE_FILTERS,
+            state="readonly",
+            width=10,
+        )
+        self.filter_type_box.pack(side=LEFT, padx=(8, 16))
+        ttk.Label(filters, text="开始日期").pack(side=LEFT)
+        self.filter_start_entry = ttk.Entry(
+            filters,
+            textvariable=self.filter_start_var,
+            width=12,
+        )
+        self.filter_start_entry.pack(side=LEFT, padx=(8, 16))
+        ttk.Label(filters, text="结束日期").pack(side=LEFT)
+        self.filter_end_entry = ttk.Entry(
+            filters,
+            textvariable=self.filter_end_var,
+            width=12,
+        )
+        self.filter_end_entry.pack(side=LEFT, padx=(8, 8))
+        ttk.Label(
+            filters,
+            text="格式：YYYYMMDD；填写后点“刷新作品”",
+        ).pack(side=LEFT, padx=(0, 16))
+        self.clear_filter_button = ttk.Button(
+            filters,
+            text="清空条件",
+            command=self.clear_load_filters,
+        )
+        self.clear_filter_button.pack(side=LEFT, padx=(8, 0))
 
         table_frame = ttk.Frame(self.download_tab)
         table_frame.pack(fill=BOTH, expand=True, pady=(14, 10))
@@ -535,6 +593,21 @@ class DownloaderGUI:
             textvariable=self.max_pages_var,
             width=10,
         ).grid(row=4, column=1, sticky="w", padx=(14, 0), pady=8)
+        ttk.Label(form, text="同时下载文件数").grid(
+            row=5, column=0, sticky="w", pady=8
+        )
+        ttk.Spinbox(
+            form,
+            from_=GUI_DOWNLOAD_WORKERS_MIN,
+            to=GUI_DOWNLOAD_WORKERS_MAX,
+            textvariable=self.download_workers_var,
+            width=10,
+        ).grid(row=5, column=1, sticky="w", padx=(14, 0), pady=8)
+        ttk.Label(
+            form,
+            text="默认 6；建议 4～8，网络不稳定时调低",
+            style="Subtitle.TLabel",
+        ).grid(row=5, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=8)
         ttk.Label(
             form,
             text=(
@@ -543,13 +616,13 @@ class DownloaderGUI:
             ),
             style="Subtitle.TLabel",
             wraplength=820,
-        ).grid(row=5, column=1, columnspan=3, sticky="w", padx=(14, 0), pady=(8, 18))
+        ).grid(row=6, column=1, columnspan=3, sticky="w", padx=(14, 0), pady=(8, 18))
         ttk.Button(
             form,
             text="保存并应用设置",
             style="Accent.TButton",
             command=self.save_settings,
-        ).grid(row=6, column=1, sticky="w", padx=(14, 0))
+        ).grid(row=7, column=1, sticky="w", padx=(14, 0))
         form.columnconfigure(1, weight=1)
         form.columnconfigure(2, weight=1)
         form.rowconfigure(0, weight=1)
@@ -580,15 +653,19 @@ class DownloaderGUI:
 
 GUI 使用快速列表接口，不采用原终端批量采集时的随机请求等待。本人作品会在本次运行中缓存，公开与私密作品之间切换会直接复用；需要重新从接口读取时点击“刷新作品”。后续页只追加新行，不会反复重建整张作品表。接口提供总数时显示“当前 / 总数”和百分比进度；未提供总数时显示当前数量、页码以及是否仍有下一页。加载结束后会明确显示最终数量。
 
+刷新作品前可设置“全部类型 / 视频 / 图集 / 实况”和开始、结束日期作为加载条件；日期支持 YYYYMMDD 或 YYYY-MM-DD，起止日期均包含当天。程序逐页读取时只显示符合条件的作品；设置开始日期后，读到更早作品即停止后续分页。类型条件需要读取每页后判断，因为抖音接口不提供媒体类型参数。修改或清空条件后再次点击“刷新作品”生效。
+
 下载进度
 
 作品列表的“任务状态”列会实时显示等待处理、下载中、已完成、已跳过、部分失败、失败或已停止。图集、实况以及启用了封面或音乐的作品还会显示单个作品内部“当前文件 / 文件总数”。窗口底部显示作品总体“已处理 / 总数”以及完成、跳过、失败数量。失败原因同时写入列表和 Excel 清单。
+
+设置页可将“同时下载文件数”设为 1～12，默认 6。不同作者或保存目录会同时推进，但视频、图片、实况、封面和音乐合计不会超过该上限。通常建议 4～8；如果频繁超时或断连，请调低并发。
 
 Excel 清单还会记录作品接口返回的播放量、点赞数、评论数、收藏数和分享数。数值为 0 时保留 0；接口没有提供的统计项保持空白。这里的“评论数”是数量，不包含评论正文；评论正文仍使用“全部原功能”中的评论采集功能。
 
 永久删除线上原作品
 
-删除按钮只在个人作品和私密作品中可用，收藏夹不能删除。程序不会检查作品是否已经下载，也不会删除本地文件；确认后直接调用抖音官网批量删除能力。官网每次最多接收 50 个作品 ID，程序会自动拆成多批，因此 GUI 不受官网人工选择 100 条的限制。任务状态会逐项显示已删除、删除失败或删除结果未知。程序不会自动重试结果未知的批次，请刷新作品列表核对。停止任务会阻止后续批次；正在提交的一批可能已经生效，需要刷新确认。
+个人作品、私密作品以及收藏夹中的本人作品都可以永久删除。收藏夹来源不再依赖可能缺失或不一致的本地作者字段，而是直接把选中的作品 ID 提交给抖音官网；本人作品可正常删除，非本人作品由官网拒绝并显示失败。这不是“移出收藏夹”，而是永久删除本人抖音原作品。程序不会检查作品是否已经下载，也不会删除本地文件；确认后会等待抖音官网作品列表完成加载，主动进入“批量管理”，再调用官网批量删除能力。官网每次最多接收 50 个作品 ID，程序会自动拆成多批，因此 GUI 不受官网人工选择 100 条的限制。任务状态会逐项显示已删除、删除失败或删除结果未知。程序不会自动重试结果未知的批次，请刷新作品列表核对。停止任务会阻止后续批次；正在提交的一批可能已经生效，需要刷新确认。
 
 文件规则
 
@@ -622,6 +699,9 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
         self.static_cover_var.set(values.get("static_cover", False))
         self.music_var.set(values.get("music", False))
         self.original_quality_var.set(values.get("original_quality", False))
+        self.download_workers_var.set(
+            normalize_download_workers(values.get("download_workers"))
+        )
         self.max_pages_var.set(int(values.get("max_pages") or 0))
         self.cookie_state_var.set(
             "Cookie：已就绪" if values.get("cookie_ready") else "Cookie：需要设置"
@@ -634,12 +714,14 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
         self.status_var.set(text)
         self.source_box.configure(state="disabled" if state else "readonly")
         self.list_pages_spinbox.configure(state="disabled" if state else "normal")
+        self.filter_type_box.configure(state="disabled" if state else "readonly")
+        self.filter_start_entry.configure(state="disabled" if state else "normal")
+        self.filter_end_entry.configure(state="disabled" if state else "normal")
+        self.clear_filter_button.configure(state="disabled" if state else "normal")
         self.load_button.configure(state="disabled" if state else "normal")
         self.download_button.configure(state="disabled" if state else "normal")
         self.estimate_button.configure(state="disabled" if state else "normal")
-        delete_enabled = (
-            not state and self._source() in {SOURCE_PUBLIC, SOURCE_PRIVATE}
-        )
+        delete_enabled = not state
         self.delete_button.configure(state="normal" if delete_enabled else "disabled")
         collection_enabled = not state and self._source() == SOURCE_COLLECTION
         self.collection_box.configure(
@@ -775,7 +857,7 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
         self.refresh_collections_button.configure(
             state="normal" if collection else "disabled"
         )
-        self.delete_button.configure(state="disabled" if collection else "normal")
+        self.delete_button.configure(state="normal")
         self._clear_tree()
         if collection:
             self.load_collections()
@@ -820,6 +902,16 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             return
         source = self._source()
         pages = max(self.list_pages_var.get(), 0)
+        try:
+            start_date = parse_work_filter_date(self.filter_start_var.get())
+            end_date = parse_work_filter_date(self.filter_end_var.get())
+            if start_date and end_date and start_date > end_date:
+                raise ValueError("开始日期不能晚于结束日期")
+        except ValueError as error:
+            messagebox.showwarning("加载条件", str(error), parent=self.root)
+            return
+        selected_type = self.filter_type_var.get()
+        media_type = "" if selected_type == WORK_TYPE_FILTER_ALL else selected_type
         operation = f"加载{SOURCE_LABELS[source]}"
         self.last_work_progress = None
         self._set_busy(True, f"正在{operation}…", cancellable=True)
@@ -832,6 +924,9 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             task = self.backend.load_collection_works(
                 collection.id,
                 pages,
+                media_type=media_type,
+                start_date=start_date,
+                end_date=end_date,
                 expected_total=collection.count or None,
                 force_refresh=force_refresh,
                 progress=lambda state: self.root.after(
@@ -846,6 +941,9 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             task = self.backend.load_owner_works(
                 source,
                 pages,
+                media_type=media_type,
+                start_date=start_date,
+                end_date=end_date,
                 force_refresh=force_refresh,
                 progress=lambda state: self.root.after(
                     0,
@@ -862,6 +960,14 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             self.tree.delete(row)
         self.selection_var.set("尚未加载作品")
 
+    def clear_load_filters(self) -> None:
+        if self.busy:
+            return
+        self.filter_type_var.set(WORK_TYPE_FILTER_ALL)
+        self.filter_start_var.set("")
+        self.filter_end_var.set("")
+        self.selection_var.set("加载条件已清空；点击“刷新作品”重新加载全部作品")
+
     def _works_loaded(self, works: list[WorkItem]) -> None:
         source = self._source()
         scope = SOURCE_SCOPE_LABELS[source]
@@ -874,6 +980,13 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
         if source in {SOURCE_PUBLIC, SOURCE_PRIVATE}:
             other = "私密作品" if source == SOURCE_PUBLIC else "公开作品"
             excluded_text = f"，已排除{other} {excluded} 个"
+        filter_excluded = (
+            self.last_work_progress.filter_excluded_count
+            if self.last_work_progress
+            else 0
+        )
+        if filter_excluded:
+            excluded_text += f"，加载条件排除 {filter_excluded} 个"
         limited = bool(
             self.last_work_progress
             and self.last_work_progress.page_limit
@@ -883,6 +996,11 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             text = (
                 f"已达到读取页数限制：当前{scope} {len(works)} 个"
                 f"{excluded_text}，接口仍有下一页"
+            )
+        elif self.last_work_progress and self.last_work_progress.stopped_by_start_date:
+            text = (
+                f"加载完成：{scope}符合条件 {len(works)} 个{excluded_text}，"
+                "已读到开始日期并停止继续读取更早作品"
             )
         else:
             text = f"加载完成：{scope}共 {len(works)} 个{excluded_text}"
@@ -917,24 +1035,29 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             else:
                 detail = (
                     f"账号数据 {state.fetched_count} / {state.total_count}，"
-                    f"当前列表 {len(state.items)} 个"
+                    f"当前符合加载条件 {len(state.items)} 个"
                 )
         else:
             if source in {SOURCE_PUBLIC, SOURCE_PRIVATE}:
                 other = "私密作品" if source == SOURCE_PUBLIC else "公开作品"
                 detail = (
                     f"账号数据已读取 {state.fetched_count} 个，"
-                    f"当前{scope} {len(state.items)} 个，"
+                    f"当前{scope} {len(state.items)} 个（符合加载条件），"
                     f"已排除{other} {state.excluded_count} 个"
                 )
+                if state.filter_excluded_count:
+                    detail += f"，加载条件排除 {state.filter_excluded_count} 个"
             elif state.fetched_count == len(state.items):
                 detail = f"已加载 {len(state.items)} 个（接口未提供总数）"
             else:
                 detail = (
                     f"账号数据已读取 {state.fetched_count} 个（总数未知），"
-                    f"当前列表 {len(state.items)} 个"
+                    f"当前符合加载条件 {len(state.items)} 个"
                 )
-        tail = "仍有下一页" if state.more_available else "已读到最后一页"
+        if state.stopped_by_start_date:
+            tail = "已达到开始日期，停止读取更早作品"
+        else:
+            tail = "仍有下一页" if state.more_available else "已读到最后一页"
         message = f"{operation}：{detail}，{page_text}，{tail}"
         self.status_var.set(message)
         self.selection_var.set(message)
@@ -1074,7 +1197,12 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             if source == SOURCE_COLLECTION
             else None
         )
-        operation = f"下载 {len(selected)} 个作品"
+        download_workers = normalize_download_workers(
+            self.download_workers_var.get()
+        )
+        self.download_workers_var.set(download_workers)
+        self.active_download_workers = download_workers
+        operation = f"下载 {len(selected)} 个作品（并发 {download_workers}）"
         self.active_download_ids = {item.id for item in selected}
         for item in selected:
             self._set_download_status(item.id, "等待处理")
@@ -1091,6 +1219,7 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
                 static_cover=self.static_cover_var.get(),
                 music=self.music_var.get(),
                 original_quality=self.original_quality_var.get(),
+                download_workers=download_workers,
                 progress=lambda state: self.root.after(
                     0,
                     self._download_progress,
@@ -1116,7 +1245,8 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             value=state.processed,
         )
         message = (
-            f"下载进度 {state.processed} / {state.total}："
+            f"下载进度 {state.processed} / {state.total}"
+            f"（并发 {getattr(self, 'active_download_workers', GUI_DOWNLOAD_WORKERS_DEFAULT)}）："
             f"完成 {state.completed}，跳过 {state.skipped}，失败 {state.failed}"
         )
         if state.status == "下载中" and state.file_total:
@@ -1153,13 +1283,6 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
         if self.busy:
             return
         source = self._source()
-        if source not in {SOURCE_PUBLIC, SOURCE_PRIVATE}:
-            messagebox.showwarning(
-                "删除原作品",
-                "删除功能只用于本人的公开作品或私密作品，不支持收藏夹。",
-                parent=self.root,
-            )
-            return
         selected = self._selected()
         if not selected:
             messagebox.showwarning("选择作品", "请至少选择一个作品", parent=self.root)
@@ -1168,7 +1291,13 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             "永久删除抖音原作品",
             (
                 f"确定永久删除选中的 {len(selected)} 个抖音原作品吗？\n\n"
-                "删除后无法恢复，本地文件不受影响。"
+                + (
+                    "当前来源是收藏夹：这会提交永久删除原作品，"
+                    "不是移出收藏夹；非本人作品会由官网拒绝。\n\n"
+                    if source == SOURCE_COLLECTION
+                    else ""
+                )
+                + "删除后无法恢复，本地文件不受影响。"
             ),
             icon="warning",
             parent=self.root,
@@ -1278,7 +1407,7 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
             self._error(error)
             return
         self.manifest = rows
-        scope = "选中作品" if selected else "当前全部作品"
+        scope = "选中作品" if selected else "当前显示作品"
         self.status_var.set(f"已导出{scope} {len(rows)} 个：{result}")
 
     def choose_output(self) -> None:
@@ -1304,6 +1433,9 @@ Excel 清单还会记录作品接口返回的播放量、点赞数、评论数�
                 static_cover=self.static_cover_var.get(),
                 music=self.music_var.get(),
                 original_quality=self.original_quality_var.get(),
+                download_workers=normalize_download_workers(
+                    self.download_workers_var.get()
+                ),
                 max_pages=self.max_pages_var.get(),
             ),
             self._settings_saved,

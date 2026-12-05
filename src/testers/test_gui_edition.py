@@ -1,6 +1,6 @@
-from asyncio import Semaphore, run
+from asyncio import Semaphore, run, sleep
 from concurrent.futures import Future
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,8 +9,16 @@ import pytest
 
 from src.config import Parameter
 from src.downloader.download import Downloader
-from src.gui_edition.app import PROJECT_ROOT, DownloaderGUI, TerminalSession
+from src.gui_edition.app import (
+    PROJECT_ROOT,
+    DownloaderGUI,
+    TerminalSession,
+    parse_work_filter_date,
+)
 from src.gui_edition.backend import (
+    GUI_DOWNLOAD_WORKERS_DEFAULT,
+    GUI_DOWNLOAD_WORKERS_MAX,
+    GUI_DOWNLOAD_WORKERS_MIN,
     GUI_SETTINGS_PROFILE,
     DeleteProgress,
     DeleteResult,
@@ -27,8 +35,10 @@ from src.gui_edition.backend import (
     douyin_playwright_cookies,
     expected_file_name,
     export_manifest,
+    filter_loaded_works,
     format_estimated_size,
     find_douyin_browser,
+    normalize_download_workers,
     optional_count,
     statistic_from_raw,
     work_from_raw,
@@ -68,6 +78,44 @@ def test_work_summary_distinguishes_video_album_live_and_private():
     assert video.create_time == datetime.fromtimestamp(1_700_000_000).strftime(
         "%Y%m%d_%H%M%S"
     )
+
+
+def test_work_load_conditions_support_type_and_inclusive_date_range():
+    video = work_from_raw(
+        raw_work(
+            aweme_id="100",
+            create_time=int(datetime(2025, 7, 31, 8, 8, 6).timestamp()),
+        )
+    )
+    album_in_range = work_from_raw(
+        raw_work(
+            aweme_id="200",
+            create_time=int(datetime(2025, 7, 30, 20, 51, 50).timestamp()),
+            images=[{"url_list": ["image"]}],
+        )
+    )
+    album_too_old = work_from_raw(
+        raw_work(
+            aweme_id="300",
+            create_time=int(datetime(2025, 7, 29, 23, 59, 59).timestamp()),
+            images=[{"url_list": ["image"]}],
+        )
+    )
+
+    filtered = filter_loaded_works(
+        [video, album_in_range, album_too_old],
+        media_type="图集",
+        start_date=date(2025, 7, 30),
+        end_date=date(2025, 7, 31),
+    )
+
+    assert [item.id for item in filtered] == ["200"]
+    assert parse_work_filter_date("2025/07/31").isoformat() == "2025-07-31"
+    with pytest.raises(ValueError, match="开始日期不能晚于结束日期"):
+        start = parse_work_filter_date("20250801")
+        end = parse_work_filter_date("20250731")
+        if start and end and start > end:
+            raise ValueError("开始日期不能晚于结束日期")
 
 
 def test_describe_media_treats_empty_images_as_video():
@@ -514,6 +562,13 @@ def test_gui_profile_also_applies_required_names_to_embedded_terminal():
     }
 
 
+def test_gui_download_concurrency_is_safely_bounded():
+    assert normalize_download_workers(None) == GUI_DOWNLOAD_WORKERS_DEFAULT
+    assert normalize_download_workers(0) == GUI_DOWNLOAD_WORKERS_MIN
+    assert normalize_download_workers(7) == 7
+    assert normalize_download_workers(99) == GUI_DOWNLOAD_WORKERS_MAX
+
+
 def test_parameter_accepts_ten_character_caption_limit():
     parameter = Parameter.__new__(Parameter)
     parameter.logger = SimpleNamespace(info=lambda *args: None, warning=lambda *args: None)
@@ -625,6 +680,97 @@ def test_owner_public_private_switch_reuses_fast_list_cache(monkeypatch):
             "request_interval": False,
         }
     ]
+
+
+def test_owner_load_conditions_stop_paging_after_crossing_start_date(monkeypatch):
+    page_calls = []
+
+    def timestamp(value: str) -> int:
+        return int(datetime.strptime(value, "%Y%m%d").timestamp())
+
+    class FakeOwnerAccount:
+        def __init__(self, _parameter, **_kwargs):
+            self.response = []
+            self.finished = False
+
+        async def run(self):
+            pages = [
+                {
+                    "aweme_list": [
+                        raw_work(
+                            aweme_id="100",
+                            create_time=timestamp("20250731"),
+                            images=[{"url_list": ["new"]}],
+                        ),
+                        raw_work(
+                            aweme_id="200",
+                            create_time=timestamp("20250729"),
+                            images=[{"url_list": ["old"]}],
+                        ),
+                    ],
+                    "max_cursor": "next",
+                    "has_more": True,
+                },
+                {
+                    "aweme_list": [
+                        raw_work(
+                            aweme_id="300",
+                            create_time=timestamp("20250728"),
+                            images=[{"url_list": ["older"]}],
+                        )
+                    ],
+                    "max_cursor": "last",
+                    "has_more": False,
+                },
+            ]
+            for data in pages:
+                page_calls.append(data["max_cursor"])
+                self.check_response(data)
+                await self._continue_paging()
+                if self.finished:
+                    break
+            return self.response, None, None
+
+        def check_response(self, data, *_args, **_kwargs):
+            self.response.extend(data["aweme_list"])
+            self.finished = not data["has_more"]
+
+        async def _continue_paging(self):
+            return None
+
+        @staticmethod
+        def is_private_work(item):
+            return bool((item.get("status") or {}).get("self_see"))
+
+        @classmethod
+        def filter_private_works(cls, data):
+            return [item for item in data if cls.is_private_work(item)]
+
+    monkeypatch.setattr(
+        "src.gui_edition.backend.OwnerAccount",
+        FakeOwnerAccount,
+    )
+    backend = GuiBackend()
+    backend.application = SimpleNamespace(
+        parameter=SimpleNamespace(cookie_state=True)
+    )
+    backend.service = object()
+    progress_states = []
+
+    works = run(
+        backend.load_owner_works(
+            SOURCE_PUBLIC,
+            media_type="图集",
+            start_date=date(2025, 7, 30),
+            end_date=date(2025, 7, 31),
+            progress=progress_states.append,
+        )
+    )
+
+    assert page_calls == ["next"]
+    assert [item.id for item in works] == ["100"]
+    assert progress_states[-1].stopped_by_start_date is True
+    assert progress_states[-1].filter_excluded_count == 1
 
 
 def test_collection_zero_pages_is_independent_from_terminal_limit(monkeypatch):
@@ -795,6 +941,40 @@ def test_unknown_list_total_says_it_is_still_loading():
     assert "仍有下一页" in selections[-1]
 
 
+def test_gui_sends_type_and_dates_as_load_conditions():
+    captured = []
+
+    class Backend:
+        @staticmethod
+        async def load_owner_works(source, pages, **kwargs):
+            captured.append((source, pages, kwargs))
+            return []
+
+    gui = DownloaderGUI.__new__(DownloaderGUI)
+    gui.busy = False
+    gui.backend = Backend()
+    gui.root = SimpleNamespace(after=lambda *_args: None)
+    gui.list_pages_var = SimpleNamespace(get=lambda: 0)
+    gui.filter_type_var = SimpleNamespace(get=lambda: "图集")
+    gui.filter_start_var = SimpleNamespace(get=lambda: "20250701")
+    gui.filter_end_var = SimpleNamespace(get=lambda: "2025-07-31")
+    gui._source = lambda: SOURCE_PRIVATE
+    gui._set_busy = lambda *_args, **_kwargs: None
+    gui._clear_tree = lambda: None
+    gui._submit_cancellable = (
+        lambda coroutine, _success, _operation: run(coroutine)
+    )
+
+    gui.load_works(force_refresh=True)
+
+    source, pages, kwargs = captured[0]
+    assert (source, pages) == (SOURCE_PRIVATE, 0)
+    assert kwargs["media_type"] == "图集"
+    assert kwargs["start_date"] == date(2025, 7, 1)
+    assert kwargs["end_date"] == date(2025, 7, 31)
+    assert kwargs["force_refresh"] is True
+
+
 def test_gui_export_uses_selection_or_all_loaded_items(tmp_path, monkeypatch):
     exported_groups = []
 
@@ -894,6 +1074,10 @@ def test_completed_task_clears_indeterminate_progress_value():
     gui.source_var = SimpleNamespace(get=lambda: "个人作品")
     gui.source_box = Widget()
     gui.list_pages_spinbox = Widget()
+    gui.filter_type_box = Widget()
+    gui.filter_start_entry = Widget()
+    gui.filter_end_entry = Widget()
+    gui.clear_filter_button = Widget()
     gui.load_button = Widget()
     gui.download_button = Widget()
     gui.delete_button = Widget()
@@ -1000,6 +1184,10 @@ def test_gui_download_progress_updates_row_and_totals():
 
 
 def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
+    active_groups = 0
+    max_active_groups = 0
+    download_semaphores = []
+
     class Cleaner:
         @staticmethod
         def filter_name(value, default=""):
@@ -1013,6 +1201,11 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
             return f"{data['create_time']}_{data['desc']}"
 
         async def batch_processing(self, data, root, **kwargs):
+            nonlocal active_groups, max_active_groups
+            download_semaphores.append(kwargs.get("semaphore"))
+            active_groups += 1
+            max_active_groups = max(max_active_groups, active_groups)
+            await sleep(0)
             callback = kwargs.get("item_progress")
             for item in data:
                 if callback:
@@ -1020,6 +1213,7 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
                 root.joinpath(f"{item['gui_file_name']}.mp4").touch()
                 if callback:
                     callback(item["id"], "已完成", 1, 1, "1 / 1 个文件成功")
+            active_groups -= 1
 
     class FakeService:
         parameter = SimpleNamespace(CLEANER=Cleaner())
@@ -1085,6 +1279,7 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
         backend.download_selected(
             [first, second],
             source=SOURCE_PUBLIC,
+            download_workers=7,
             progress=progress.append,
         )
     )
@@ -1100,6 +1295,9 @@ def test_download_selected_groups_by_author_and_exports_manifest(tmp_path):
     assert progress[-1].processed == 2
     assert progress[-1].completed == 2
     assert progress[-1].failed == 0
+    assert max_active_groups == 2
+    assert len({id(value) for value in download_semaphores}) == 1
+    assert download_semaphores[0]._value == 7
     manifest_paths = list(tmp_path.glob("下载清单_*.xlsx"))
     assert len(manifest_paths) == 1
     first_row = next(row for row in rows if row.work_id == first.id)
@@ -1196,7 +1394,97 @@ def test_delete_batch_calls_official_multi_delete_module():
     assert [item.status for item in results] == ["已删除", "已删除"]
 
 
-def test_delete_owner_works_uses_official_fifty_item_batches(monkeypatch):
+def test_delete_page_waits_for_owner_feed_and_enters_batch_manager():
+    calls = []
+
+    class Button:
+        @staticmethod
+        async def wait_for(**kwargs):
+            calls.append(("button-ready", kwargs))
+
+        @staticmethod
+        async def click():
+            calls.append(("button-click", {}))
+
+    class Page:
+        @staticmethod
+        async def goto(url, **kwargs):
+            calls.append(("goto", {"url": url, **kwargs}))
+
+        @staticmethod
+        async def wait_for_function(script, **kwargs):
+            calls.append(("wait-function", {"script": script, **kwargs}))
+
+        @staticmethod
+        def get_by_text(text, **kwargs):
+            calls.append(("button", {"text": text, **kwargs}))
+            return Button()
+
+    run(GuiBackend._prepare_douyin_delete_page(Page()))
+
+    waits = [value for name, value in calls if name == "wait-function"]
+    assert "/aweme/v1/web/private/aweme/" in waits[0]["script"]
+    assert "/aweme/v1/web/aweme/delete/multi/" in waits[1]["script"]
+    assert ("button", {"text": "批量管理", "exact": True}) in calls
+    assert calls.index(("button-click", {})) < calls.index(
+        ("wait-function", waits[1])
+    )
+
+
+def test_delete_page_retries_page_preparation_without_submitting_delete():
+    calls = []
+
+    class Button:
+        @staticmethod
+        async def wait_for(**_kwargs):
+            return None
+
+        @staticmethod
+        async def click():
+            calls.append("button-click")
+
+    class Page:
+        attempts = 0
+
+        async def goto(self, *_args, **_kwargs):
+            self.attempts += 1
+            calls.append(f"goto-{self.attempts}")
+
+        async def wait_for_function(self, script, **_kwargs):
+            if self.attempts == 1 and "private/aweme" in script:
+                raise RuntimeError("temporary network failure")
+            calls.append("module-ready" if "delete/multi" in script else "feed-ready")
+
+        @staticmethod
+        def get_by_text(*_args, **_kwargs):
+            return Button()
+
+        @staticmethod
+        async def wait_for_timeout(_value):
+            calls.append("retry-wait")
+
+    run(GuiBackend._prepare_douyin_delete_page(Page()))
+
+    assert calls == [
+        "goto-1",
+        "retry-wait",
+        "goto-2",
+        "feed-ready",
+        "button-click",
+        "module-ready",
+    ]
+
+
+def test_delete_collection_owner_works_uses_official_fifty_item_batches(monkeypatch):
+    class Button:
+        @staticmethod
+        async def wait_for(**_kwargs):
+            return None
+
+        @staticmethod
+        async def click():
+            return None
+
     class Page:
         url = "https://www.douyin.com/user/self"
 
@@ -1209,12 +1497,12 @@ def test_delete_owner_works_uses_official_fifty_item_batches(monkeypatch):
             return None
 
         @staticmethod
-        async def wait_for_load_state(*_args, **_kwargs):
+        async def wait_for_function(*_args, **_kwargs):
             return None
 
         @staticmethod
-        async def wait_for_timeout(_value):
-            return None
+        def get_by_text(*_args, **_kwargs):
+            return Button()
 
     class Context:
         def __init__(self):
@@ -1263,9 +1551,17 @@ def test_delete_owner_works_uses_official_fifty_item_batches(monkeypatch):
             cookie_str="sessionid=test-value",
         )
     )
-    backend.service = object()
+    class Service:
+        owner = SimpleNamespace(url="https://www.douyin.com/user/owner")
+
+        @staticmethod
+        async def check_sec_user_id(_url):
+            return "MS4wLjAB"
+
+    backend.service = Service()
     backend._owner_works_cache[0] = [raw_work()]
     backend._owner_works_progress_cache[0] = (1, False, 120)
+    backend._collection_works_cache[("collection", 0, None)] = [raw_work()]
     items = [
         work_from_raw(raw_work(aweme_id=str(10_000 + index)))
         for index in range(120)
@@ -1290,7 +1586,7 @@ def test_delete_owner_works_uses_official_fifty_item_batches(monkeypatch):
     results = run(
         backend.delete_owner_works(
             items,
-            source=SOURCE_PRIVATE,
+            source=SOURCE_COLLECTION,
             progress=progress.append,
         )
     )
@@ -1301,13 +1597,35 @@ def test_delete_owner_works_uses_official_fifty_item_batches(monkeypatch):
     assert progress[-1].deleted == 120
     assert backend._owner_works_cache == {}
     assert backend._owner_works_progress_cache == {}
+    assert backend._collection_works_cache == {}
 
 
-def test_delete_owner_works_rejects_collection_source_before_browser():
+def test_delete_collection_does_not_pre_reject_author_mismatch(monkeypatch):
     backend = GuiBackend()
-    item = work_from_raw(raw_work())
+    backend.application = SimpleNamespace(
+        parameter=SimpleNamespace(
+            cookie_state=True,
+            cookie_str="sessionid=test-value",
+        )
+    )
 
-    with pytest.raises(ValueError, match="收藏夹作品不能"):
+    backend.service = object()
+    item = work_from_raw(
+        raw_work(
+            author={
+                "nickname": "其他作者",
+                "uid": "other-uid",
+                "sec_uid": "other-sec-user-id",
+            }
+        )
+    )
+
+    monkeypatch.setattr(
+        "src.gui_edition.backend.find_douyin_browser",
+        lambda: (_ for _ in ()).throw(RuntimeError("browser stage reached")),
+    )
+
+    with pytest.raises(RuntimeError, match="browser stage reached"):
         run(backend.delete_owner_works([item], source=SOURCE_COLLECTION))
 
 
@@ -1332,10 +1650,11 @@ def test_gui_delete_confirmation_cancel_does_not_start_task(monkeypatch):
     assert calls == []
 
 
-def test_gui_confirmed_delete_submits_selected_owner_works(monkeypatch):
+def test_gui_confirmed_delete_submits_collection_owner_works(monkeypatch):
     item = work_from_raw(raw_work())
     submitted = []
     statuses = []
+    confirmations = []
 
     class Backend:
         @staticmethod
@@ -1358,7 +1677,7 @@ def test_gui_confirmed_delete_submits_selected_owner_works(monkeypatch):
     gui.backend = Backend()
     gui.progress = Progress()
     gui.selection_var = SimpleNamespace(set=lambda _value: None)
-    gui._source = lambda: SOURCE_PUBLIC
+    gui._source = lambda: SOURCE_COLLECTION
     gui._selected = lambda: [item]
     gui._set_download_status = lambda work_id, value: statuses.append((work_id, value))
     gui._set_busy = lambda *_args, **_kwargs: None
@@ -1371,32 +1690,39 @@ def test_gui_confirmed_delete_submits_selected_owner_works(monkeypatch):
     gui._submit_cancellable = submit
     monkeypatch.setattr(
         "src.gui_edition.app.messagebox.askyesno",
-        lambda *_args, **_kwargs: True,
+        lambda _title, message, **_kwargs: confirmations.append(message) or True,
     )
 
     gui.delete_selected()
 
-    assert submitted[0][:2] == ([item.id], SOURCE_PUBLIC)
+    assert submitted[0][:2] == ([item.id], SOURCE_COLLECTION)
     assert callable(submitted[0][2])
     assert statuses == [(item.id, "等待删除")]
     assert gui.active_delete_ids == {item.id}
+    assert "不是移出收藏夹" in confirmations[0]
+    assert "非本人作品会由官网拒绝" in confirmations[0]
 
 
-def test_gui_collection_source_cannot_start_delete(monkeypatch):
-    warnings = []
+def test_gui_collection_source_enables_owner_delete():
+    states = []
+
+    class Widget:
+        @staticmethod
+        def configure(**kwargs):
+            states.append(kwargs["state"])
+
     gui = DownloaderGUI.__new__(DownloaderGUI)
     gui.busy = False
-    gui.root = object()
     gui._source = lambda: SOURCE_COLLECTION
-    monkeypatch.setattr(
-        "src.gui_edition.app.messagebox.showwarning",
-        lambda title, message, **_kwargs: warnings.append((title, message)),
-    )
+    gui.collection_box = Widget()
+    gui.refresh_collections_button = Widget()
+    gui.delete_button = Widget()
+    gui._clear_tree = lambda: None
+    gui.load_collections = lambda: states.append("loaded")
 
-    gui.delete_selected()
+    gui._source_changed()
 
-    assert len(warnings) == 1
-    assert "不支持收藏夹" in warnings[0][1]
+    assert states == ["readonly", "normal", "normal", "loaded"]
 
 
 def test_gui_delete_progress_updates_each_row_and_batch_totals():
